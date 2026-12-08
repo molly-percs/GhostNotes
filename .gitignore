@@ -1,0 +1,10 @@
+notes.json
+notes.json.tmp
+notes.json.defekt-*
+error.log
+update-ready.txt
+*.ico
+*.lnk
+*.exe
+*.nupkg
+*.zip
