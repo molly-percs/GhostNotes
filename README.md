@@ -6,7 +6,7 @@ Transparente, schwebende Notizen für Windows – komplett in PowerShell + WPF, 
 
 - **Unsichtbar bei Bildschirmfreigabe**: Notizen werden automatisch vor Screen-Capture / Bildschirmfreigaben (Teams, Zoom, OBS usw.) verborgen (`SetWindowDisplayAffinity`).
 - **Freie Transparenz & Farben**: Hintergrund- und Textfarbe sowie Deckkraft lassen sich frei anpassen – oder schnell per **Rechtsklick halten + nach links/rechts ziehen** ändern.
-- **Rich-Text-Formatierung**: Fett, Kursiv, Unterstrichen, Ausrichtung, Aufzählungen, Nummerierungen, Schriftgröße sowie sauberes Einfügen aus Browsern/Office (HTML & RTF).
+- **Rich-Text-Formatierung**: Fett, Kursiv, Unterstrichen, Durchgestrichen, Ausrichtung, Aufzählungen, Nummerierungen, Schriftgröße sowie sauberes Einfügen aus Browsern, Office und Markdown-Apps (HTML, RTF und Markdown werden automatisch formatiert übernommen).
 - **Immer im Vordergrund (Pin)**: Jede Notiz lässt sich einzeln nach vorne pinnen oder nach hinten legen.
 - **Globales Tastenkürzel**: `Win + Alt + Plus` erstellt aus jeder Anwendung heraus eine neue Notiz.
 - **Übersicht**: Alle Notizen nach Datum gruppiert verwalten, suchen/öffnen und einzeln oder gesammelt löschen.

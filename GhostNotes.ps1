@@ -767,9 +767,35 @@ function Step-FontSize($c, [int]$dir) {
 }
 
 # ---------- Einfuegen mit Formatierung ----------
-# Webseiten, Teams, Outlook im Browser liefern nur HTML. Das wandeln wir in Notiz-Format um:
-# fett, kursiv, unterstrichen, Aufzaehlungen, Nummerierungen, Absaetze, Zeilenumbrueche
-function ConvertFrom-Html([string]$html) {
+# Relative Ueberschriftengroesse passend zur aktuellen Schriftgroesse der Notiz
+function Get-HeadingSize([double]$baseSize, [int]$level) {
+    if ($baseSize -le 0) { return 0.0 }
+    $idx = 0
+    for ($i = 0; $i -lt $script:FontSteps.Count; $i++) {
+        $idx = $i
+        if ($script:FontSteps[$i] -ge $baseSize - 0.1) { break }
+    }
+    $bump = if ($level -eq 1) { 2 } elseif ($level -eq 2) { 1 } else { 0 }
+    return [double]$script:FontSteps[[Math]::Min($script:FontSteps.Count - 1, $idx + $bump)]
+}
+
+function Format-XamlRun([string]$text, [bool]$bold, [bool]$italic, [bool]$under, [bool]$strike, [double]$fontSize) {
+    if ($text.Length -eq 0) { return '' }
+    $sb = New-Object Text.StringBuilder
+    [void]$sb.Append('<Run')
+    if ($bold) { [void]$sb.Append(' FontWeight="Bold"') }
+    if ($italic) { [void]$sb.Append(' FontStyle="Italic"') }
+    if ($under -and $strike) { [void]$sb.Append(' TextDecorations="Underline,Strikethrough"') }
+    elseif ($under) { [void]$sb.Append(' TextDecorations="Underline"') }
+    elseif ($strike) { [void]$sb.Append(' TextDecorations="Strikethrough"') }
+    if ($fontSize -gt 0) { [void]$sb.Append(' FontSize="').Append($fontSize.ToString([Globalization.CultureInfo]::InvariantCulture)).Append('"') }
+    [void]$sb.Append('>').Append([Security.SecurityElement]::Escape($text)).Append('</Run>')
+    return $sb.ToString()
+}
+
+# Webseiten, Teams, Outlook im Browser liefern oft HTML. Das wandeln wir in Notiz-Format um:
+# fett, kursiv, unterstrichen, durchgestrichen, Ueberschriften, Aufzaehlungen, Nummerierungen, Absaetze
+function ConvertFrom-Html([string]$html, [double]$baseSize = 0) {
     $a = $html.IndexOf('<!--StartFragment-->'); $b = $html.IndexOf('<!--EndFragment-->')
     if ($a -ge 0 -and $b -gt $a) { $html = $html.Substring($a + 20, $b - $a - 20) }
     else { $i = $html.IndexOf('<body', [StringComparison]::OrdinalIgnoreCase); if ($i -ge 0) { $html = $html.Substring($html.IndexOf('>', $i) + 1) } }
@@ -777,7 +803,7 @@ function ConvertFrom-Html([string]$html) {
     $para = New-Object Text.StringBuilder
     $lists = New-Object Collections.ArrayList
     $fmt = New-Object Collections.ArrayList
-    $st = @{ HasText = $false; Skip = $null }
+    $st = @{ HasText = $false; Skip = $null; Pre = $false }
 
     function Flush-Para {
         if ($st.HasText) {
@@ -797,16 +823,30 @@ function ConvertFrom-Html([string]$html) {
         if ($m.Value.StartsWith('<!--')) { continue }
         if ($m.Groups[4].Success) {
             if ($st.Skip) { continue }
-            $t = [Net.WebUtility]::HtmlDecode(($m.Groups[4].Value -replace '[ \t\r\n]+', ' '))
+            $rawText = [Net.WebUtility]::HtmlDecode($m.Groups[4].Value)
+            $bo = $false; $it = $false; $un = $false; $sr = $false; $sz = $baseSize
+            foreach ($f in $fmt) {
+                if ($f.B) { $bo = $true }
+                if ($f.I) { $it = $true }
+                if ($f.U) { $un = $true }
+                if ($f.S) { $sr = $true }
+                if ($f.Sz) { $sz = [double]$f.Sz }
+            }
+            if ($st.Pre) {
+                $preLines = ($rawText -replace "`r`n", "`n" -replace "`r", "`n") -split "`n"
+                for ($pi = 0; $pi -lt $preLines.Count; $pi++) {
+                    if ($pi -gt 0) { [void]$para.Append('<LineBreak/>') }
+                    if ($preLines[$pi].Length -gt 0) {
+                        [void]$para.Append((Format-XamlRun $preLines[$pi] $bo $it $un $sr $sz))
+                        $st.HasText = $true
+                    }
+                }
+                continue
+            }
+            $t = $rawText -replace '[ \t\r\n]+', ' '
             if (-not $st.HasText) { $t = $t.TrimStart() }
             if ($t.Length -eq 0) { continue }
-            $bo = $false; $it = $false; $un = $false
-            foreach ($f in $fmt) { if ($f.B) { $bo = $true }; if ($f.I) { $it = $true }; if ($f.U) { $un = $true } }
-            [void]$para.Append('<Run')
-            if ($bo) { [void]$para.Append(' FontWeight="Bold"') }
-            if ($it) { [void]$para.Append(' FontStyle="Italic"') }
-            if ($un) { [void]$para.Append(' TextDecorations="Underline"') }
-            [void]$para.Append('>').Append([Security.SecurityElement]::Escape($t)).Append('</Run>')
+            [void]$para.Append((Format-XamlRun $t $bo $it $un $sr $sz))
             $st.HasText = $true
             continue
         }
@@ -817,8 +857,18 @@ function ConvertFrom-Html([string]$html) {
         if ($st.Skip) { continue }
         switch -regex ($tag) {
             '^br$' { if ($st.HasText) { [void]$para.Append('<LineBreak/>') }; break }
-            '^h[1-6]$' { Flush-Para; if ($close) { Pop-Fmt $tag } else { [void]$fmt.Add(@{ Tag = $tag; B = $true }) }; break }
-            '^(p|div|tr|blockquote|pre|table|section|article|header|footer|dt|dd)$' { Flush-Para; break }
+            '^h([1-6])$' {
+                Flush-Para
+                if ($close) { Pop-Fmt $tag }
+                else {
+                    $lvl = [int]$matches[1]
+                    $hSz = Get-HeadingSize $baseSize $lvl
+                    [void]$fmt.Add(@{ Tag = $tag; B = $true; Sz = $hSz })
+                }
+                break
+            }
+            '^pre$' { Flush-Para; $st.Pre = -not $close; break }
+            '^(p|div|tr|blockquote|table|section|article|header|footer|dt|dd)$' { Flush-Para; break }
             '^(ul|ol)$' {
                 Flush-Para
                 if ($close) {
@@ -841,17 +891,25 @@ function ConvertFrom-Html([string]$html) {
                 if (-not $close) { [void]$sb.Append('<ListItem>'); $top.LiOpen = $true }
                 break
             }
-            '^(td|th)$' { if ($close -and $st.HasText) { [void]$para.Append('<Run>   </Run>') }; break }
-            '^(b|strong|i|em|u|ins|span|font|a|mark|small|sub|sup|cite|code)$' {
+            '^(td|th)$' {
+                if ($tag -eq 'th') {
+                    if ($close) { Pop-Fmt $tag } else { [void]$fmt.Add(@{ Tag = $tag; B = $true }) }
+                }
+                if ($close -and $st.HasText) { [void]$para.Append((Format-XamlRun '   ' $false $false $false $false $baseSize)) }
+                break
+            }
+            '^(b|strong|i|em|u|ins|s|del|strike|span|font|a|mark|small|sub|sup|cite|code)$' {
                 if ($close) { Pop-Fmt $tag; break }
                 if ($attr.TrimEnd().EndsWith('/')) { break }
                 $f = @{ Tag = $tag }
                 if ($tag -in 'b', 'strong') { $f.B = $true }
                 if ($tag -in 'i', 'em', 'cite') { $f.I = $true }
                 if ($tag -in 'u', 'ins') { $f.U = $true }
+                if ($tag -in 's', 'del', 'strike') { $f.S = $true }
                 if ($attr -match 'font-weight\s*:\s*(bold|bolder|[6-9]00)') { $f.B = $true }
                 if ($attr -match 'font-style\s*:\s*italic') { $f.I = $true }
                 if ($attr -match 'text-decoration[^;"]*underline') { $f.U = $true }
+                if ($attr -match 'text-decoration[^;"]*line-through') { $f.S = $true }
                 [void]$fmt.Add($f)
                 break
             }
@@ -863,7 +921,407 @@ function ConvertFrom-Html([string]$html) {
     return '<Section xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xml:space="preserve">' + $sb.ToString() + '</Section>'
 }
 
-# vor dem Einfuegen: Stelle und Schriftgroesse merken, HTML umwandeln
+# ---------- Markdown beim Einfuegen in Formatierung umwandeln ----------
+# Erzeugt aus kopiertem Markdown (z. B. aus Chat-Apps, Editoren, T3 Code) sauberen formatierten Text
+$script:DeMonthsRx = '^(Januar|Februar|März|Maerz|April|Mai|Juni|Juli|August|September|Oktober|November|Dezember)\b'
+
+function Test-IsMarkdown([string]$text) {
+    if ([string]::IsNullOrWhiteSpace($text)) { return $false }
+    $text = $text -replace "`r`n", "`n" -replace "`r", "`n"
+    if ($text -match '\*\*[^\s*](?:[^\n]*?[^\s*])?\*\*') { return $true }
+    if ($text -match '(?<!\w)__[^\s_](?:[^\r\n]*?[^\s_])?__(?!\w)') { return $true }
+    if ($text -match '(?<!\*)\*[^\s*](?:[^*\r\n]*?[^\s*])?\*(?!\*)') { return $true }
+    if ($text -match '(?<!\w)_[^\s_](?:[^_\r\n]*?[^\s_])?_(?!\w)') { return $true }
+    if ($text -match '~~[^\s~](?:[^\r\n]*?[^\s~])?~~') { return $true }
+    if ($text -match '`[^`\r\n]+`') { return $true }
+    if ($text -match '!?\[[^\]\r\n]+\]\([^\s)\r\n]+\)') { return $true }
+    if ($text -match '(?m)^[ \t]*#{1,6}[ \t]+\S') { return $true }
+    if ($text -match '(?m)^[ \t]*[-*+][ \t]+\S') { return $true }
+    if ($text -match '(?m)^[ \t]*>[ \t]+\S') { return $true }
+    if ($text -match '(?m)^[ \t]*(?:```|~~~)') { return $true }
+    if ($text -match '(?m)^[ \t]*\|?(?:[ \t]*:?-{3,}:?[ \t]*\|)+[ \t]*:?-{3,}:?[ \t]*\|?[ \t]*$') { return $true }
+    $ordMatches = [regex]::Matches($text, '(?m)^[ \t]*(\d+)[.)][ \t]+(\S[^\r\n]*)')
+    if ($ordMatches.Count -ge 2) { return $true }
+    if ($ordMatches.Count -eq 1 -and $ordMatches[0].Groups[1].Value -eq '1' -and $ordMatches[0].Groups[2].Value -notmatch $script:DeMonthsRx) { return $true }
+    return $false
+}
+
+function Find-MarkdownClose([string]$text, [int]$start, [string]$delim, [bool]$wordSafe) {
+    $dLen = $delim.Length
+    $len = $text.Length
+    $pos = $start
+    while ($pos -le $len - $dLen) {
+        $ch = $text[$pos]
+        if ($ch -eq '\' -and $pos + 1 -lt $len) { $pos += 2; continue }
+        if ($ch -eq '`') {
+            $endTick = $text.IndexOf('`', $pos + 1)
+            if ($endTick -gt $pos) { $pos = $endTick + 1; continue }
+        }
+        # Bei einfachem * eingebettetes ** ueberspringen, damit *kursiv **und fett** hier* und *kursiv **und fett*** klappen
+        if ($delim -eq '*' -and $pos + 1 -lt $len -and $text.Substring($pos, 2) -eq '**') {
+            $pos += 2; continue
+        }
+        if ($text.Substring($pos, $dLen) -eq $delim) {
+            # Bei ** am Ende von *** (z. B. **fett und *kursiv***) die hinteren beiden * nehmen, damit inneres * erhalten bleibt
+            if ($delim -eq '**' -and $pos + 2 -lt $len -and $text[$pos + 2] -eq '*') { $pos++; continue }
+            if ($pos -gt $start -and -not [char]::IsWhiteSpace($text[$pos - 1])) {
+                $afterIdx = $pos + $dLen
+                $okAfter = $true
+                if ($wordSafe -and $afterIdx -lt $len -and $text[$afterIdx] -match '\w') { $okAfter = $false }
+                if ($delim -eq '*' -and $afterIdx -lt $len -and $text[$afterIdx] -eq '*') { $okAfter = $false }
+                if ($okAfter) { return $pos }
+            }
+        }
+        $pos++
+    }
+    return -1
+}
+
+function ConvertTo-MarkdownRuns([string]$text, [bool]$bold = $false, [bool]$italic = $false, [bool]$under = $false, [bool]$strike = $false, [double]$fontSize = 0) {
+    $out = New-Object Text.StringBuilder
+    $buf = New-Object Text.StringBuilder
+    $len = $text.Length
+    $i = 0
+
+    function Flush-Buf {
+        if ($buf.Length -gt 0) {
+            [void]$out.Append((Format-XamlRun $buf.ToString() $bold $italic $under $strike $fontSize))
+            [void]$buf.Clear()
+        }
+    }
+
+    while ($i -lt $len) {
+        $ch = $text[$i]
+
+        # Backslash-Escape
+        if ($ch -eq '\' -and $i + 1 -lt $len -and '\*_~`[]()#+-!|'.IndexOf($text[$i + 1]) -ge 0) {
+            [void]$buf.Append($text[$i + 1]); $i += 2; continue
+        }
+
+        # Inline-Code `...` oder ``...``
+        if ($ch -eq '`') {
+            $tLen = 1
+            while ($i + $tLen -lt $len -and $text[$i + $tLen] -eq '`') { $tLen++ }
+            $fence = $text.Substring($i, $tLen)
+            $end = $text.IndexOf($fence, $i + $tLen)
+            if ($end -gt $i + $tLen) {
+                $code = $text.Substring($i + $tLen, $end - $i - $tLen)
+                if ($code.Length -ge 2 -and $code.StartsWith(' ') -and $code.EndsWith(' ') -and $code.Trim().Length -gt 0) { $code = $code.Substring(1, $code.Length - 2) }
+                Flush-Buf
+                [void]$out.Append((Format-XamlRun $code $bold $italic $under $strike $fontSize))
+                $i = $end + $tLen; continue
+            }
+        }
+
+        # Bilder ![alt](url) und Links [text](url)
+        if (($ch -eq '[' -or ($ch -eq '!' -and $i + 1 -lt $len -and $text[$i + 1] -eq '['))) {
+            $rest = $text.Substring($i)
+            $lm = [regex]::Match($rest, '^!?\[((?:[^\[\]]|\[[^\[\]]*\])+)\]\(([^)\r\n]+)\)')
+            if ($lm.Success) {
+                Flush-Buf
+                [void]$out.Append((ConvertTo-MarkdownRuns $lm.Groups[1].Value $bold $italic $under $strike $fontSize))
+                $i += $lm.Length; continue
+            }
+        }
+
+        # Einfaches Inline-HTML in Markdown (<br>, <b>, <i>, <u>, <s>, <del>)
+        if ($ch -eq '<') {
+            $rest = $text.Substring($i)
+            $bm = [regex]::Match($rest, '^<br\s*/?>', 'IgnoreCase')
+            if ($bm.Success) {
+                Flush-Buf
+                [void]$out.Append('<LineBreak/>')
+                $i += $bm.Length; continue
+            }
+            $hm = [regex]::Match($rest, '^<(b|strong|i|em|u|ins|s|del|strike)>(.*?)</\1>', 'IgnoreCase')
+            if ($hm.Success) {
+                Flush-Buf
+                $ht = $hm.Groups[1].Value.ToLowerInvariant()
+                $nb = $bold -or ($ht -in 'b', 'strong')
+                $ni = $italic -or ($ht -in 'i', 'em')
+                $nu = $under -or ($ht -in 'u', 'ins')
+                $ns = $strike -or ($ht -in 's', 'del', 'strike')
+                [void]$out.Append((ConvertTo-MarkdownRuns $hm.Groups[2].Value $nb $ni $nu $ns $fontSize))
+                $i += $hm.Length; continue
+            }
+        }
+
+        # ***fett+kursiv*** und ___fett+kursiv___
+        if ($i + 3 -lt $len -and ($text.Substring($i, 3) -eq '***' -or $text.Substring($i, 3) -eq '___')) {
+            $d = $text.Substring($i, 3)
+            $ws = $d[0] -eq '_'
+            $okBefore = (-not $ws) -or ($i -eq 0) -or ($text[$i - 1] -notmatch '\w')
+            if ($okBefore -and -not [char]::IsWhiteSpace($text[$i + 3]) -and $text[$i + 3] -ne $d[0]) {
+                $end = Find-MarkdownClose $text ($i + 3) $d $ws
+                if ($end -gt $i + 3) {
+                    Flush-Buf
+                    [void]$out.Append((ConvertTo-MarkdownRuns $text.Substring($i + 3, $end - $i - 3) $true $true $under $strike $fontSize))
+                    $i = $end + 3; continue
+                }
+            }
+        }
+
+        # **fett** und __fett__
+        if ($i + 2 -lt $len -and ($text.Substring($i, 2) -eq '**' -or $text.Substring($i, 2) -eq '__')) {
+            $d = $text.Substring($i, 2)
+            $ws = $d[0] -eq '_'
+            $okBefore = (-not $ws) -or ($i -eq 0) -or ($text[$i - 1] -notmatch '\w')
+            if ($okBefore -and -not [char]::IsWhiteSpace($text[$i + 2]) -and $text[$i + 2] -ne $d[0]) {
+                $end = Find-MarkdownClose $text ($i + 2) $d $ws
+                if ($end -gt $i + 2) {
+                    Flush-Buf
+                    [void]$out.Append((ConvertTo-MarkdownRuns $text.Substring($i + 2, $end - $i - 2) $true $italic $under $strike $fontSize))
+                    $i = $end + 2; continue
+                }
+            }
+        }
+
+        # ~~durchgestrichen~~
+        if ($i + 2 -lt $len -and $text.Substring($i, 2) -eq '~~') {
+            if (-not [char]::IsWhiteSpace($text[$i + 2]) -and $text[$i + 2] -ne '~') {
+                $end = Find-MarkdownClose $text ($i + 2) '~~' $false
+                if ($end -gt $i + 2) {
+                    Flush-Buf
+                    [void]$out.Append((ConvertTo-MarkdownRuns $text.Substring($i + 2, $end - $i - 2) $bold $italic $under $true $fontSize))
+                    $i = $end + 2; continue
+                }
+            }
+        }
+
+        # *kursiv* und _kursiv_
+        if ($i + 1 -lt $len -and ($ch -eq '*' -or $ch -eq '_')) {
+            $ws = $ch -eq '_'
+            $okBefore = (-not $ws) -or ($i -eq 0) -or ($text[$i - 1] -notmatch '\w')
+            if ($okBefore -and -not [char]::IsWhiteSpace($text[$i + 1]) -and $text[$i + 1] -ne $ch) {
+                $end = Find-MarkdownClose $text ($i + 1) ([string]$ch) $ws
+                if ($end -gt $i + 1) {
+                    Flush-Buf
+                    [void]$out.Append((ConvertTo-MarkdownRuns $text.Substring($i + 1, $end - $i - 1) $bold $true $under $strike $fontSize))
+                    $i = $end + 1; continue
+                }
+            }
+        }
+
+        [void]$buf.Append($ch)
+        $i++
+    }
+    Flush-Buf
+    return $out.ToString()
+}
+
+function ConvertFrom-Markdown([string]$md, [double]$baseSize = 0) {
+    $lines = ($md -replace "`r`n", "`n" -replace "`r", "`n") -split "`n"
+    $sb = New-Object Text.StringBuilder
+    $lists = New-Object Collections.ArrayList
+    $inCode = $false
+    $codeFenceChar = ''
+    $codeFenceLen = 0
+    $hasBlock = $false
+    $pendingBlank = $false
+    $lastWasHeading = $false
+
+    function Close-AllLists {
+        for ($k = $lists.Count - 1; $k -ge 0; $k--) {
+            if ($lists[$k].LiOpen) { [void]$sb.Append('</ListItem>') }
+            [void]$sb.Append('</List>')
+        }
+        $lists.Clear()
+    }
+
+    function Open-ListItem([int]$indent, [string]$marker) {
+        while ($lists.Count -gt 0 -and $indent -lt $lists[$lists.Count - 1].Indent) {
+            $top = $lists[$lists.Count - 1]
+            if ($top.LiOpen) { [void]$sb.Append('</ListItem>') }
+            [void]$sb.Append('</List>')
+            $lists.RemoveAt($lists.Count - 1)
+        }
+        if ($lists.Count -gt 0 -and $indent -eq $lists[$lists.Count - 1].Indent -and $lists[$lists.Count - 1].Marker -ne $marker) {
+            $top = $lists[$lists.Count - 1]
+            if ($top.LiOpen) { [void]$sb.Append('</ListItem>') }
+            [void]$sb.Append('</List>')
+            $lists.RemoveAt($lists.Count - 1)
+        }
+        if ($lists.Count -eq 0 -or $indent -gt $lists[$lists.Count - 1].Indent) {
+            if ($lists.Count -gt 0 -and -not $lists[$lists.Count - 1].LiOpen) {
+                [void]$sb.Append('<ListItem>'); $lists[$lists.Count - 1].LiOpen = $true
+            }
+            [void]$sb.Append("<List MarkerStyle=`"$marker`">")
+            [void]$lists.Add(@{ Indent = $indent; Marker = $marker; LiOpen = $false })
+        }
+        $top = $lists[$lists.Count - 1]
+        if ($top.LiOpen) { [void]$sb.Append('</ListItem>'); $top.LiOpen = $false }
+        [void]$sb.Append('<ListItem>')
+        $top.LiOpen = $true
+    }
+
+    function Split-TableCells([string]$row) {
+        $t = $row.Trim()
+        if ($t.StartsWith('|')) { $t = $t.Substring(1) }
+        if ($t.EndsWith('|')) { $t = $t.Substring(0, $t.Length - 1) }
+        return @($t -split '(?<!\\)\|' | ForEach-Object { ($_.Trim()) -replace '\\\|', '|' })
+    }
+
+    $tableSepRx = '^[ \t]*\|?(?:[ \t]*:?-{3,}:?[ \t]*\|)+[ \t]*:?-{3,}:?[ \t]*\|?[ \t]*$'
+
+    for ($idx = 0; $idx -lt $lines.Count; $idx++) {
+        $line = $lines[$idx]
+
+        # Codeblock-Grenze ``` oder ~~~
+        if ($line -match '^[ \t]*(`{3,}|~{3,})(.*)$') {
+            $fc = $matches[1][0]; $fl = $matches[1].Length; $rest = $matches[2].Trim()
+            if (-not $inCode) {
+                Close-AllLists
+                if ($pendingBlank -and $hasBlock -and -not $lastWasHeading) { [void]$sb.Append('<Paragraph/>') }
+                $pendingBlank = $false; $lastWasHeading = $false
+                $inCode = $true; $codeFenceChar = $fc; $codeFenceLen = $fl
+                continue
+            } elseif ($fc -eq $codeFenceChar -and $fl -ge $codeFenceLen -and $rest -eq '') {
+                $inCode = $false; $hasBlock = $true
+                continue
+            }
+        }
+        if ($inCode) {
+            if ($line.Length -eq 0) { [void]$sb.Append('<Paragraph/>') }
+            else { [void]$sb.Append('<Paragraph>').Append((Format-XamlRun $line $false $false $false $false $baseSize)).Append('</Paragraph>') }
+            $hasBlock = $true; $lastWasHeading = $false
+            continue
+        }
+
+        # Leerzeile
+        if ($line -match '^[ \t]*$') {
+            if ($lists.Count -gt 0) {
+                $nextIdx = $idx + 1
+                while ($nextIdx -lt $lines.Count -and $lines[$nextIdx] -match '^[ \t]*$') { $nextIdx++ }
+                if ($nextIdx -lt $lines.Count -and $lines[$nextIdx] -match '^[ \t]*(?:[-*+][ \t]+|\d+[.)][ \t]+)') { continue }
+                Close-AllLists
+            }
+            if ($hasBlock) { $pendingBlank = $true }
+            continue
+        }
+
+        # Ueberschrift (# .. ######)
+        if ($line -match '^[ \t]*(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$') {
+            $lvl = $matches[1].Length; $txt = $matches[2]
+            Close-AllLists
+            if ($pendingBlank -and $hasBlock) { [void]$sb.Append('<Paragraph/>') }
+            $pendingBlank = $false
+            $hSz = Get-HeadingSize $baseSize $lvl
+            [void]$sb.Append('<Paragraph>').Append((ConvertTo-MarkdownRuns $txt $true $false $false $false $hSz)).Append('</Paragraph>')
+            $hasBlock = $true; $lastWasHeading = $true
+            continue
+        }
+
+        # Trennlinie (---, ***, ___)
+        if ($lines.Count -gt 1 -and $line -match '^[ \t]*(?:-[ \t]*){3,}$|^[ \t]*(?:\*[ \t]*){3,}$|^[ \t]*(?:_[ \t]*){3,}$') {
+            Close-AllLists
+            [void]$sb.Append('<Paragraph>').Append((Format-XamlRun '──────────' $false $false $false $false $baseSize)).Append('</Paragraph>')
+            $pendingBlank = $false; $hasBlock = $true; $lastWasHeading = $false
+            continue
+        }
+
+        # Markdown-Tabelle
+        if ($line.Contains('|') -and $idx + 1 -lt $lines.Count -and $lines[$idx + 1] -match $tableSepRx) {
+            Close-AllLists
+            if ($pendingBlank -and $hasBlock -and -not $lastWasHeading) { [void]$sb.Append('<Paragraph/>') }
+            $pendingBlank = $false
+            $hdrCells = Split-TableCells $line
+            $rowSb = New-Object Text.StringBuilder
+            for ($ci = 0; $ci -lt $hdrCells.Count; $ci++) {
+                if ($ci -gt 0) { [void]$rowSb.Append((Format-XamlRun '   ' $false $false $false $false $baseSize)) }
+                [void]$rowSb.Append((ConvertTo-MarkdownRuns $hdrCells[$ci] $true $false $false $false $baseSize))
+            }
+            [void]$sb.Append('<Paragraph>').Append($rowSb.ToString()).Append('</Paragraph>')
+            $idx++   # Trennzeile ueberspringen
+            while ($idx + 1 -lt $lines.Count -and $lines[$idx + 1].Contains('|') -and $lines[$idx + 1] -notmatch '^[ \t]*$') {
+                $idx++
+                $cells = Split-TableCells $lines[$idx]
+                $rowSb = New-Object Text.StringBuilder
+                for ($ci = 0; $ci -lt $cells.Count; $ci++) {
+                    if ($ci -gt 0) { [void]$rowSb.Append((Format-XamlRun '   ' $false $false $false $false $baseSize)) }
+                    [void]$rowSb.Append((ConvertTo-MarkdownRuns $cells[$ci] $false $false $false $false $baseSize))
+                }
+                [void]$sb.Append('<Paragraph>').Append($rowSb.ToString()).Append('</Paragraph>')
+            }
+            $hasBlock = $true; $lastWasHeading = $false
+            continue
+        }
+
+        # Aufzaehlung (-, *, +) inkl. Checkboxen (- [ ] / - [x])
+        if ($line -match '^([ \t]*)[-*+][ \t]+(.*)$') {
+            $indent = ($matches[1] -replace "`t", '    ').Length
+            $itemTxt = $matches[2]
+            if ($itemTxt -match '^\[ \][ \t]+(.*)$') { $itemTxt = [string][char]0x2610 + ' ' + $matches[1] }
+            elseif ($itemTxt -match '^\[[xX]\][ \t]+(.*)$') { $itemTxt = [string][char]0x2611 + ' ' + $matches[1] }
+            if ($lists.Count -eq 0 -and $pendingBlank -and $hasBlock -and -not $lastWasHeading) { [void]$sb.Append('<Paragraph/>') }
+            $pendingBlank = $false
+            Open-ListItem $indent 'Disc'
+            [void]$sb.Append('<Paragraph>').Append((ConvertTo-MarkdownRuns $itemTxt $false $false $false $false $baseSize)).Append('</Paragraph>')
+            $hasBlock = $true; $lastWasHeading = $false
+            continue
+        }
+
+        # Nummerierte Liste (1. / 1)) - deutsche Datumsangaben wie "12. Dezember" nicht verfaelschen
+        if ($line -match '^([ \t]*)(\d+)[.)][ \t]+(.*)$') {
+            $indent = ($matches[1] -replace "`t", '    ').Length
+            $num = [int]$matches[2]; $itemTxt = $matches[3]
+            $nextOrd = $false
+            for ($ni = $idx + 1; $ni -lt $lines.Count; $ni++) {
+                if ($lines[$ni] -match '^[ \t]*$') { continue }
+                if ($lines[$ni] -match '^[ \t]*\d+[.)][ \t]+') { $nextOrd = $true }
+                break
+            }
+            $isList = ($lists.Count -gt 0 -and $lists[$lists.Count - 1].Marker -eq 'Decimal') -or $nextOrd -or ($num -eq 1 -and $itemTxt -notmatch $script:DeMonthsRx)
+            if ($isList) {
+                if ($lists.Count -eq 0 -and $pendingBlank -and $hasBlock -and -not $lastWasHeading) { [void]$sb.Append('<Paragraph/>') }
+                $pendingBlank = $false
+                Open-ListItem $indent 'Decimal'
+                [void]$sb.Append('<Paragraph>').Append((ConvertTo-MarkdownRuns $itemTxt $false $false $false $false $baseSize)).Append('</Paragraph>')
+                $hasBlock = $true; $lastWasHeading = $false
+                continue
+            }
+        }
+
+        # Zitat (> ...)
+        if ($line -match '^[ \t]*>[ \t]?(.*)$') {
+            $qTxt = $matches[1]
+            Close-AllLists
+            if ($pendingBlank -and $hasBlock -and -not $lastWasHeading) { [void]$sb.Append('<Paragraph/>') }
+            $pendingBlank = $false
+            if ($qTxt.Trim().Length -eq 0) {
+                [void]$sb.Append('<Paragraph/>')
+            } else {
+                [void]$sb.Append('<Paragraph>').Append((Format-XamlRun ([string][char]0x2502 + ' ') $false $false $false $false $baseSize)).Append((ConvertTo-MarkdownRuns $qTxt $false $true $false $false $baseSize)).Append('</Paragraph>')
+            }
+            $hasBlock = $true; $lastWasHeading = $false
+            continue
+        }
+
+        # Normaler Absatz
+        Close-AllLists
+        if ($pendingBlank -and $hasBlock -and -not $lastWasHeading) { [void]$sb.Append('<Paragraph/>') }
+        $pendingBlank = $false
+        [void]$sb.Append('<Paragraph>').Append((ConvertTo-MarkdownRuns $line $false $false $false $false $baseSize)).Append('</Paragraph>')
+        $hasBlock = $true; $lastWasHeading = $false
+    }
+
+    Close-AllLists
+    if ($sb.Length -eq 0) { return $null }
+    return '<Section xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xml:space="preserve">' + $sb.ToString() + '</Section>'
+}
+
+# Korrigiert fehlerhafte UTF-8-als-Windows-1252-Dekodierung in CF_HTML (bekanntes .NET-WPF-Verhalten)
+function Repair-HtmlEncoding([string]$html, [string]$plain) {
+    if (-not $html) { return $html }
+    if ($html -match '\u00C3[\u00A4\u00B6\u00BC\u009F\u201E\u2013\u0153\u00A9]|\u00E2\u20AC[\u201C\u201D\u2013\u2014\u00A6]' -and ($plain -notmatch '\u00C3')) {
+        try {
+            $bytes = [Text.Encoding]::GetEncoding(1252).GetBytes($html)
+            return [Text.Encoding]::UTF8.GetString($bytes)
+        } catch {}
+    }
+    return $html
+}
+
+# vor dem Einfuegen: Stelle und Schriftgroesse merken, HTML oder Markdown umwandeln
 function Start-Paste($c, $e) {
     $rtb = $c.Txt
     $c.PasteStart = $rtb.Selection.Start.GetPositionAtOffset(0, [Windows.Documents.LogicalDirection]::Backward)
@@ -871,14 +1329,30 @@ function Start-Paste($c, $e) {
     $c.PasteSize = if ($p -is [Windows.Documents.TextElement] -or $p -is [Windows.Documents.FlowDocument]) { [double]$p.FontSize } else { [double]$rtb.FontSize }
     $d = $e.DataObject
     $c.PasteKeepSize = $d.GetDataPresent([Windows.DataFormats]::Xaml)   # aus einer anderen Notiz: alles behalten, auch die Groesse
-    if (-not $c.PasteKeepSize -and -not $d.GetDataPresent([Windows.DataFormats]::Rtf) -and $d.GetDataPresent([Windows.DataFormats]::Html)) {
-        try {
-            $x = ConvertFrom-Html ([string]$d.GetData([Windows.DataFormats]::Html))
-            if ($x) {
-                $e.DataObject = New-Object Windows.DataObject ([Windows.DataFormats]::Xaml, $x)
-                $e.FormatToApply = [Windows.DataFormats]::Xaml
-            }
-        } catch { Write-Log $_ }
+    if (-not $c.PasteKeepSize -and -not $d.GetDataPresent([Windows.DataFormats]::Rtf)) {
+        $plain = ''
+        if ($d.GetDataPresent([Windows.DataFormats]::UnicodeText)) { $plain = [string]$d.GetData([Windows.DataFormats]::UnicodeText) }
+        elseif ($d.GetDataPresent([Windows.DataFormats]::Text))    { $plain = [string]$d.GetData([Windows.DataFormats]::Text) }
+
+        $x = $null
+        if ($d.GetDataPresent([Windows.DataFormats]::Html)) {
+            try {
+                $html = Repair-HtmlEncoding ([string]$d.GetData([Windows.DataFormats]::Html)) $plain
+                $x = ConvertFrom-Html $html $c.PasteSize
+                # Falls das HTML keine echte Formatierung enthaelt (z. B. aus einem Editor/Codefeld), aber der Klartext Markdown ist -> Markdown konvertieren
+                if ($x -and $x -notmatch 'FontWeight=|FontStyle=|TextDecorations=|<List\b' -and (Test-IsMarkdown $plain)) {
+                    $mx = ConvertFrom-Markdown $plain $c.PasteSize
+                    if ($mx) { $x = $mx }
+                }
+            } catch { Write-Log $_ }
+        } elseif ($plain -and (Test-IsMarkdown $plain)) {
+            try { $x = ConvertFrom-Markdown $plain $c.PasteSize } catch { Write-Log $_ }
+        }
+        if ($x) {
+            $e.DataObject = New-Object Windows.DataObject ([Windows.DataFormats]::Xaml, $x)
+            $e.FormatToApply = [Windows.DataFormats]::Xaml
+            $c.PasteKeepSize = $true   # Groessen wurden bereits relativ zu PasteSize gesetzt
+        }
     }
     $c.Pasted = $true
 }
